@@ -868,7 +868,7 @@ fn create_default_backend(
             "CODEX_TRAY_CLAUDE_CMD",
             "CODEX_TRAY_CLAUDE_USAGE_FILE",
             "claude-usage.json",
-            None,
+            Some(("claude", &["-p", "/usage", "--output-format", "json"])),
             config.config_path.as_deref(),
         ))),
         BackendProvider::CommandCode => Ok(Box::new(JsonProviderBackend::new(
@@ -1313,9 +1313,241 @@ pub fn parse_provider_usage_json(
         return Ok(snapshot);
     }
 
+    if let Some(text) = object.get("result").and_then(Value::as_str)
+        && text.contains("Current session")
+    {
+        return parse_claude_usage_text(provider, text, SystemTime::now(), local_utc_offset_secs());
+    }
+
     Err(CoreError::InvalidRateLimit(
         "unrecognized usage JSON schema".to_owned(),
     ))
+}
+
+/// Parses the text returned by `claude -p /usage`, e.g.
+/// `Current session: 37% used · resets Nov 30, 8:20pm (America/Sao_Paulo)`.
+/// Reset times are in the machine's local time zone; `utc_offset_secs` converts them to UTC.
+fn parse_claude_usage_text(
+    provider: BackendProvider,
+    text: &str,
+    now: SystemTime,
+    utc_offset_secs: i64,
+) -> Result<UsageSnapshot, CoreError> {
+    let mut session = None;
+    let mut week = None;
+    for line in text.lines().map(str::trim) {
+        if session.is_none() && line.starts_with("Current session") {
+            session = Some(parse_claude_usage_line(line, 300, now, utc_offset_secs)?);
+        } else if line.starts_with("Current week")
+            && (week.is_none() || line.contains("all models"))
+        {
+            week = Some(parse_claude_usage_line(line, 10_080, now, utc_offset_secs)?);
+        }
+    }
+
+    let primary = session.ok_or_else(|| {
+        CoreError::InvalidRateLimit("missing `Current session` line in /usage output".to_owned())
+    })?;
+
+    Ok(UsageSnapshot {
+        buckets: vec![UsageBucket {
+            id: provider.id().to_owned(),
+            label: None,
+            plan_type: None,
+            primary,
+            secondary: week,
+        }],
+    })
+}
+
+fn parse_claude_usage_line(
+    line: &str,
+    duration_mins: u64,
+    now: SystemTime,
+    utc_offset_secs: i64,
+) -> Result<UsageWindow, CoreError> {
+    let invalid = || CoreError::InvalidRateLimit(format!("unrecognized /usage line: {line}"));
+
+    let (_, rest) = line.split_once(':').ok_or_else(invalid)?;
+    let (percent, rest) = rest.split_once('%').ok_or_else(invalid)?;
+    let used_percent: f64 = percent.trim().parse().map_err(|_| invalid())?;
+    if !(0.0..=100.0).contains(&used_percent) {
+        return Err(invalid());
+    }
+
+    let (_, reset) = rest.split_once("resets").ok_or_else(invalid)?;
+    let reset = reset.split('(').next().unwrap_or_default().trim();
+    let resets_at = parse_claude_reset_time(reset, now, utc_offset_secs).ok_or_else(invalid)?;
+
+    Ok(UsageWindow {
+        used_percent,
+        window_duration: Duration::from_secs(duration_mins * 60),
+        resets_at,
+    })
+}
+
+/// Parses `Nov 30, 8:20pm`, `Dec 1, 3am` or `8:20pm` (local time) into UTC.
+fn parse_claude_reset_time(
+    input: &str,
+    now: SystemTime,
+    utc_offset_secs: i64,
+) -> Option<SystemTime> {
+    let (date_part, time_part) = match input.rsplit_once(',') {
+        Some((date, time)) => (Some(date.trim()), time.trim()),
+        None => (None, input.trim()),
+    };
+
+    let time = time_part.to_ascii_lowercase();
+    let (clock, pm) = if let Some(clock) = time.strip_suffix("pm") {
+        (clock.trim(), true)
+    } else if let Some(clock) = time.strip_suffix("am") {
+        (clock.trim(), false)
+    } else {
+        return None;
+    };
+    let (hour, minute) = match clock.split_once(':') {
+        Some((h, m)) => (h.parse::<i64>().ok()?, m.parse::<i64>().ok()?),
+        None => (clock.parse::<i64>().ok()?, 0),
+    };
+    if !(1..=12).contains(&hour) || !(0..=59).contains(&minute) {
+        return None;
+    }
+    let hour24 = (hour % 12) + if pm { 12 } else { 0 };
+    let secs_of_day = hour24 * 3600 + minute * 60;
+
+    let now_secs = i64::try_from(now.duration_since(UNIX_EPOCH).ok()?.as_secs()).ok()?;
+    let local_now = now_secs + utc_offset_secs;
+
+    let local_secs = match date_part {
+        Some(date) => {
+            let (month_name, day) = date.split_once(' ')?;
+            let month = match month_name.trim().get(..3)?.to_ascii_lowercase().as_str() {
+                "jan" => 1,
+                "feb" => 2,
+                "mar" => 3,
+                "apr" => 4,
+                "may" => 5,
+                "jun" => 6,
+                "jul" => 7,
+                "aug" => 8,
+                "sep" => 9,
+                "oct" => 10,
+                "nov" => 11,
+                "dec" => 12,
+                _ => return None,
+            };
+            let day: u32 = day.trim().parse().ok()?;
+            // The year is omitted: pick the candidate closest to now that is not in the past.
+            let approx_year = 1970 + local_now.div_euclid(31_556_952);
+            (approx_year - 1..=approx_year + 1)
+                .filter_map(|year| days_from_civil(year, month, day))
+                .map(|days| days * 86_400 + secs_of_day)
+                .filter(|candidate| *candidate >= local_now - 86_400)
+                .min()?
+        }
+        None => {
+            let today = local_now.div_euclid(86_400) * 86_400 + secs_of_day;
+            if today < local_now {
+                today + 86_400
+            } else {
+                today
+            }
+        }
+    };
+
+    let utc_secs = u64::try_from(local_secs - utc_offset_secs).ok()?;
+    UNIX_EPOCH.checked_add(Duration::from_secs(utc_secs))
+}
+
+/// Current offset of the machine's local time zone from UTC, in seconds (east positive).
+#[cfg(windows)]
+fn local_utc_offset_secs() -> i64 {
+    #[repr(C)]
+    struct TimeZoneInformation {
+        bias: i32,
+        standard_name: [u16; 32],
+        standard_date: [u16; 8],
+        standard_bias: i32,
+        daylight_name: [u16; 32],
+        daylight_date: [u16; 8],
+        daylight_bias: i32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetTimeZoneInformation(info: *mut TimeZoneInformation) -> u32;
+    }
+
+    let mut info = TimeZoneInformation {
+        bias: 0,
+        standard_name: [0; 32],
+        standard_date: [0; 8],
+        standard_bias: 0,
+        daylight_name: [0; 32],
+        daylight_date: [0; 8],
+        daylight_bias: 0,
+    };
+    // SAFETY: `info` is a valid, writable TIME_ZONE_INFORMATION-layout struct.
+    let id = unsafe { GetTimeZoneInformation(&mut info) };
+    let bias = match id {
+        1 => info.bias + info.standard_bias,
+        2 => info.bias + info.daylight_bias,
+        0 => info.bias,
+        _ => return 0,
+    };
+    -i64::from(bias) * 60
+}
+
+#[cfg(unix)]
+fn local_utc_offset_secs() -> i64 {
+    use std::ffi::{c_char, c_int, c_long};
+
+    #[repr(C)]
+    struct Tm {
+        tm_sec: c_int,
+        tm_min: c_int,
+        tm_hour: c_int,
+        tm_mday: c_int,
+        tm_mon: c_int,
+        tm_year: c_int,
+        tm_wday: c_int,
+        tm_yday: c_int,
+        tm_isdst: c_int,
+        tm_gmtoff: c_long,
+        tm_zone: *const c_char,
+    }
+
+    unsafe extern "C" {
+        fn time(t: *mut i64) -> i64;
+        fn localtime_r(t: *const i64, result: *mut Tm) -> *mut Tm;
+    }
+
+    let mut tm = Tm {
+        tm_sec: 0,
+        tm_min: 0,
+        tm_hour: 0,
+        tm_mday: 0,
+        tm_mon: 0,
+        tm_year: 0,
+        tm_wday: 0,
+        tm_yday: 0,
+        tm_isdst: 0,
+        tm_gmtoff: 0,
+        tm_zone: std::ptr::null(),
+    };
+    // SAFETY: both pointers reference valid, writable stack values of the expected layout.
+    unsafe {
+        let now = time(std::ptr::null_mut());
+        if localtime_r(&now, &mut tm).is_null() {
+            return 0;
+        }
+    }
+    i64::from(tm.tm_gmtoff)
+}
+
+#[cfg(not(any(windows, unix)))]
+fn local_utc_offset_secs() -> i64 {
+    0
 }
 
 #[derive(Debug, Deserialize)]
@@ -2046,6 +2278,60 @@ fn interval_from_environment(name: &str, fallback: Duration) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_claude_usage_command_text() {
+        let output = json!({
+            "type": "result",
+            "result": "You are currently using your subscription to power your Claude Code usage\n\nCurrent session: 37% used · resets Nov 30, 8:20pm (America/Sao_Paulo)\nCurrent week (all models): 5% used · resets Dec 1, 3am (America/Sao_Paulo)\n\nWhat's contributing to your usage?",
+        })
+        .to_string();
+        let value: Value = serde_json::from_str(&output).unwrap();
+        let text = value["result"].as_str().unwrap();
+        let now = parse_iso8601_utc("2026-11-30T20:00:00Z").unwrap();
+
+        let snapshot =
+            parse_claude_usage_text(BackendProvider::Claude, text, now, -3 * 3600).unwrap();
+        let bucket = &snapshot.buckets[0];
+
+        assert_eq!(bucket.id, "claude");
+        assert_eq!(bucket.primary.used_percent, 37.0);
+        assert_eq!(
+            bucket.primary.window_duration,
+            Duration::from_secs(300 * 60)
+        );
+        assert_eq!(
+            bucket.primary.resets_at,
+            parse_iso8601_utc("2026-11-30T23:20:00Z").unwrap()
+        );
+        let secondary = bucket.secondary.as_ref().unwrap();
+        assert_eq!(secondary.used_percent, 5.0);
+        assert_eq!(
+            secondary.resets_at,
+            parse_iso8601_utc("2026-12-01T06:00:00Z").unwrap()
+        );
+    }
+
+    #[test]
+    fn claude_reset_time_rolls_over_to_next_year() {
+        let now = parse_iso8601_utc("2026-12-30T12:00:00Z").unwrap();
+        assert_eq!(
+            parse_claude_reset_time("Jan 2, 3am", now, 0),
+            parse_iso8601_utc("2027-01-02T03:00:00Z")
+        );
+    }
+
+    #[test]
+    fn claude_usage_json_is_recognized() {
+        let output = json!({
+            "type": "result",
+            "result": "Current session: 0% used · resets 8:20pm (UTC)",
+        })
+        .to_string();
+        let snapshot = parse_provider_usage_json(BackendProvider::Claude, &output).unwrap();
+        assert_eq!(snapshot.buckets[0].primary.used_percent, 0.0);
+        assert!(snapshot.buckets[0].secondary.is_none());
+    }
 
     #[test]
     fn parses_multiple_rate_limit_buckets() {
