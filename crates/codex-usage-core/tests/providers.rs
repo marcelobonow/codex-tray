@@ -10,9 +10,11 @@ use std::{
 };
 
 use codex_usage_core::{
-    BackendProvider, CoreError, MonitorConfig, MonitorUpdate, UsageBackend, UsageBucket,
-    UsageMonitor, UsageSnapshot, UsageWindow, load_persisted_provider, parse_provider_usage_json,
-    save_persisted_provider,
+    BackendProvider, CoreError, MAX_ACTIVE_PROVIDERS, MonitorConfig, MonitorUpdate, UsageBackend,
+    UsageBucket, UsageMonitor, UsageSnapshot, UsageWindow, can_toggle_provider,
+    load_persisted_provider, load_persisted_providers, normalize_providers, parse_provider_list,
+    parse_provider_usage_json, save_persisted_provider, save_persisted_providers,
+    toggle_provider_selection,
 };
 
 struct TempDir {
@@ -963,4 +965,100 @@ fn parses_real_agy_cli_usage_json() {
 
     // Tray icon rows should show ~8% / ~8% (rounded from 8.27% and 7.95%)
     assert_eq!(snapshot.icon_usage_rows(), ("8".to_owned(), "8".to_owned()));
+}
+
+#[test]
+fn persisted_providers_round_trip_and_backward_compatibility() {
+    let dir = TempDir::new("persist-multi");
+    let config_path = dir.path().join("config.json");
+
+    // Legacy single-provider JSON still loads as a 1-element list
+    fs::write(&config_path, r#"{ "provider": "claude" }"#).expect("write legacy schema");
+    assert_eq!(
+        load_persisted_providers(&config_path),
+        Some(vec![BackendProvider::Claude])
+    );
+
+    // Multi-provider save persists up to MAX_ACTIVE_PROVIDERS unique entries and keeps `provider`
+    save_persisted_providers(
+        &config_path,
+        &[
+            BackendProvider::Codex,
+            BackendProvider::Claude,
+            BackendProvider::Antigravity,
+            BackendProvider::CommandCode,
+        ],
+    )
+    .expect("save multi-provider should succeed");
+
+    let loaded = load_persisted_providers(&config_path).expect("should load providers");
+    assert_eq!(loaded.len(), MAX_ACTIVE_PROVIDERS);
+    assert_eq!(
+        loaded,
+        vec![
+            BackendProvider::Codex,
+            BackendProvider::Claude,
+            BackendProvider::Antigravity,
+        ]
+    );
+    assert_eq!(
+        load_persisted_provider(&config_path),
+        Some(BackendProvider::Codex)
+    );
+}
+
+#[test]
+fn toggle_provider_selection_enforces_min_one_and_max_three() {
+    let one = vec![BackendProvider::Codex];
+    assert!(!can_toggle_provider(&one, BackendProvider::Codex));
+    assert_eq!(
+        toggle_provider_selection(&one, BackendProvider::Codex),
+        None
+    );
+
+    assert!(can_toggle_provider(&one, BackendProvider::Claude));
+    let two = toggle_provider_selection(&one, BackendProvider::Claude)
+        .expect("should enable second provider");
+    assert_eq!(two, vec![BackendProvider::Codex, BackendProvider::Claude]);
+
+    let three = toggle_provider_selection(&two, BackendProvider::Antigravity)
+        .expect("should enable third provider");
+    assert_eq!(
+        three,
+        vec![
+            BackendProvider::Codex,
+            BackendProvider::Claude,
+            BackendProvider::Antigravity,
+        ]
+    );
+
+    // Fourth provider is rejected when already at MAX_ACTIVE_PROVIDERS
+    assert!(!can_toggle_provider(&three, BackendProvider::CommandCode));
+    assert_eq!(
+        toggle_provider_selection(&three, BackendProvider::CommandCode),
+        None
+    );
+
+    // Disabling one of the active providers succeeds
+    assert!(can_toggle_provider(&three, BackendProvider::Claude));
+    let back_to_two = toggle_provider_selection(&three, BackendProvider::Claude)
+        .expect("should disable active provider");
+    assert_eq!(
+        back_to_two,
+        vec![BackendProvider::Codex, BackendProvider::Antigravity]
+    );
+}
+
+#[test]
+fn normalize_and_parse_provider_list_deduplicate_and_cap() {
+    assert_eq!(normalize_providers([]), vec![BackendProvider::Codex]);
+    assert_eq!(
+        parse_provider_list("claude, codex, claude, antigravity, command-code"),
+        vec![
+            BackendProvider::Claude,
+            BackendProvider::Codex,
+            BackendProvider::Antigravity,
+        ]
+    );
+    assert!(parse_provider_list("invalid,unknown").is_empty());
 }

@@ -4,6 +4,7 @@
 )]
 
 use std::{
+    collections::HashMap,
     error::Error,
     process::{Command, Stdio},
     thread,
@@ -11,12 +12,13 @@ use std::{
 };
 
 use codex_usage_core::{
-    BackendProvider, MonitorConfig, MonitorUpdate, UsageMonitor, UsageSnapshot, default_log_path,
-    install_provider_cli, log_info,
+    BackendProvider, MonitorConfig, MonitorUpdate, UsageMonitor, UsageSnapshot,
+    can_toggle_provider, default_log_path, install_provider_cli, log_info,
+    save_persisted_providers, toggle_provider_selection,
 };
 use tao::{
     event::Event,
-    event_loop::{ControlFlow, EventLoopBuilder},
+    event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
 };
 use tray_icon::{
     Icon, TrayIconBuilder,
@@ -28,17 +30,142 @@ enum UserEvent {
     Menu(MenuEvent),
 }
 
+struct ProviderTray {
+    provider: BackendProvider,
+    tray: tray_icon::TrayIcon,
+    monitor: UsageMonitor,
+    status_item: MenuItem,
+    install_item: MenuItem,
+    refresh_item: MenuItem,
+    provider_items: Vec<(BackendProvider, CheckMenuItem)>,
+    logs_item: MenuItem,
+    quit_item: MenuItem,
+}
+
+impl ProviderTray {
+    fn new(
+        provider: BackendProvider,
+        active_providers: &[BackendProvider],
+        base_config: &MonitorConfig,
+        event_proxy: &EventLoopProxy<UserEvent>,
+    ) -> Result<Self, Box<dyn Error>> {
+        let initial_status = format!("Consultando uso de {}…", provider.display_name());
+        let initial_tooltip = format!("Codex Tray — {}\n{initial_status}", provider.display_name());
+
+        let menu = Menu::new();
+        let status_item = MenuItem::new(&initial_status, false, None);
+        let install_item = MenuItem::new("Instalar antigravity-usage (npm)", false, None);
+        let refresh_item = MenuItem::new("Atualizar agora", true, None);
+        let provider_submenu = Submenu::new("Provedores", true);
+        let provider_items: Vec<(BackendProvider, CheckMenuItem)> = BackendProvider::ALL
+            .iter()
+            .map(|&candidate| {
+                let item = CheckMenuItem::new(
+                    candidate.display_name(),
+                    can_toggle_provider(active_providers, candidate),
+                    active_providers.contains(&candidate),
+                    None,
+                );
+                (candidate, item)
+            })
+            .collect();
+        for (_, item) in &provider_items {
+            provider_submenu.append(item)?;
+        }
+        let logs_item = MenuItem::new("Abrir logs", true, None);
+        let separator = PredefinedMenuItem::separator();
+        let quit_item = MenuItem::new("Sair", true, None);
+
+        menu.append(&status_item)?;
+        if provider == BackendProvider::Antigravity {
+            menu.append(&install_item)?;
+        }
+        menu.append(&refresh_item)?;
+        menu.append(&provider_submenu)?;
+        menu.append(&logs_item)?;
+        menu.append(&separator)?;
+        menu.append(&quit_item)?;
+
+        let tray = TrayIconBuilder::new()
+            .with_id(format!("codex-tray-windows-{}", provider.id()))
+            .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
+            .with_tooltip(&initial_tooltip)
+            .with_icon(usage_icon("—", "—", provider, false))
+            .build()?;
+
+        let monitor_proxy = event_proxy.clone();
+        let monitor = UsageMonitor::start(base_config.for_provider(provider), move |update| {
+            let _ = monitor_proxy.send_event(UserEvent::Monitor(update));
+        })?;
+
+        Ok(Self {
+            provider,
+            tray,
+            monitor,
+            status_item,
+            install_item,
+            refresh_item,
+            provider_items,
+            logs_item,
+            quit_item,
+        })
+    }
+
+    fn sync_provider_menu(&self, active_providers: &[BackendProvider]) {
+        for &(candidate, ref item) in &self.provider_items {
+            item.set_checked(active_providers.contains(&candidate));
+            item.set_enabled(can_toggle_provider(active_providers, candidate));
+        }
+    }
+}
+
+enum MenuAction {
+    Quit,
+    Logs,
+    Refresh(BackendProvider),
+    Install(BackendProvider),
+    ToggleProvider(BackendProvider),
+}
+
+fn resolve_menu_action(
+    trays: &HashMap<BackendProvider, ProviderTray>,
+    event: &MenuEvent,
+) -> Option<MenuAction> {
+    for entry in trays.values() {
+        if event.id() == entry.quit_item.id() {
+            return Some(MenuAction::Quit);
+        }
+        if event.id() == entry.logs_item.id() {
+            return Some(MenuAction::Logs);
+        }
+        if event.id() == entry.refresh_item.id() {
+            return Some(MenuAction::Refresh(entry.provider));
+        }
+        if event.id() == entry.install_item.id() {
+            return Some(MenuAction::Install(entry.provider));
+        }
+        if let Some(&(target, _)) = entry
+            .provider_items
+            .iter()
+            .find(|(_, item)| event.id() == item.id())
+        {
+            return Some(MenuAction::ToggleProvider(target));
+        }
+    }
+    None
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
-    let config = MonitorConfig::default();
-    let mut active_provider = config.provider;
-    let initial_status = format!("Consultando uso de {}…", active_provider.display_name());
-    let initial_tooltip = format!(
-        "Codex Tray — {}\n{initial_status}",
-        active_provider.display_name()
-    );
+    let base_config = MonitorConfig::default();
+    let mut active_providers = base_config.active_providers();
+    let active_names: Vec<&str> = active_providers
+        .iter()
+        .map(|provider| provider.display_name())
+        .collect();
     eprintln!(
         "[Codex Tray] Iniciado. Consultando limites de {}…",
-        active_provider.display_name()
+        active_names.join(", ")
     );
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
@@ -48,49 +175,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         let _ = menu_proxy.send_event(UserEvent::Menu(event));
     }));
 
-    let menu = Menu::new();
-    let status_item = MenuItem::new(&initial_status, false, None);
-    let install_item = MenuItem::new("Instalar antigravity-usage (npm)", false, None);
-    let refresh_item = MenuItem::new("Atualizar agora", true, None);
-    let provider_submenu = Submenu::new("Provedor", true);
-    let provider_items: Vec<(BackendProvider, CheckMenuItem)> = BackendProvider::ALL
-        .iter()
-        .map(|&provider| {
-            let item = CheckMenuItem::new(
-                provider.display_name(),
-                true,
-                provider == active_provider,
-                None,
-            );
-            (provider, item)
-        })
-        .collect();
-    for (_, item) in &provider_items {
-        provider_submenu.append(item)?;
+    let mut trays: HashMap<BackendProvider, ProviderTray> = HashMap::new();
+    for &provider in &active_providers {
+        let entry = ProviderTray::new(provider, &active_providers, &base_config, &event_proxy)?;
+        trays.insert(provider, entry);
     }
-    let logs_item = MenuItem::new("Abrir logs", true, None);
-    let separator = PredefinedMenuItem::separator();
-    let quit_item = MenuItem::new("Sair", true, None);
-    menu.append(&status_item)?;
-    menu.append(&install_item)?;
-    menu.append(&refresh_item)?;
-    menu.append(&provider_submenu)?;
-    menu.append(&logs_item)?;
-    menu.append(&separator)?;
-    menu.append(&quit_item)?;
-
-    let tray = TrayIconBuilder::new()
-        .with_id("codex-tray-windows")
-        .with_menu(Box::new(menu))
-        .with_menu_on_left_click(false)
-        .with_tooltip(&initial_tooltip)
-        .with_icon(usage_icon("—", "—"))
-        .build()?;
-
-    let monitor_proxy = event_proxy.clone();
-    let monitor = UsageMonitor::start(config, move |update| {
-        let _ = monitor_proxy.send_event(UserEvent::Monitor(update));
-    })?;
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -99,96 +188,130 @@ fn main() -> Result<(), Box<dyn Error>> {
             Event::UserEvent(UserEvent::Monitor(MonitorUpdate::Snapshot {
                 provider,
                 snapshot,
-            })) if provider == active_provider => {
-                eprintln!(
-                    "[Codex Tray] Uso atualizado ({}): {}",
-                    active_provider.display_name(),
-                    snapshot.summary()
-                );
-                install_item.set_enabled(false);
-                apply_snapshot(&tray, &status_item, active_provider, &snapshot);
-            }
-            Event::UserEvent(UserEvent::Monitor(MonitorUpdate::Error { provider, message }))
-                if provider == active_provider =>
-            {
-                eprintln!(
-                    "[Codex Tray] Erro ao consultar uso ({}): {message}",
-                    active_provider.display_name()
-                );
-                if let Some(pkg) = provider
-                    .default_cli_package()
-                    .filter(|pkg| message.contains(pkg) && message.contains("não foi encontrado"))
-                {
-                    install_item.set_text(format!("Instalar {pkg} (npm)"));
-                    install_item.set_enabled(true);
-                } else {
-                    install_item.set_enabled(false);
-                }
-                status_item.set_text(&message);
-                let tooltip = format!("Codex Tray — {}\n{message}", active_provider.display_name());
-                if let Err(error) = tray.set_tooltip(Some(&tooltip)) {
-                    eprintln!("[Codex Tray] Erro ao atualizar tooltip: {error}");
-                }
-                if let Err(error) = tray.set_icon(Some(usage_icon("!", "!"))) {
-                    eprintln!("[Codex Tray] Erro ao atualizar ícone: {error}");
+            })) => {
+                if let Some(entry) = trays.get(&provider) {
+                    eprintln!(
+                        "[Codex Tray] Uso atualizado ({}): {}",
+                        provider.display_name(),
+                        snapshot.summary()
+                    );
+                    entry.install_item.set_enabled(false);
+                    apply_snapshot(&entry.tray, &entry.status_item, provider, &snapshot);
                 }
             }
-            Event::UserEvent(UserEvent::Menu(event)) if event.id() == quit_item.id() => {
-                *control_flow = ControlFlow::Exit;
-            }
-            Event::UserEvent(UserEvent::Menu(event)) if event.id() == install_item.id() => {
-                if let Some(package) = active_provider.default_cli_package() {
-                    let provider = active_provider;
-                    install_item.set_enabled(false);
-                    status_item.set_text(format!("Instalando {package} via npm…"));
-                    let controller = monitor.controller();
-                    let install_proxy = event_proxy.clone();
-                    let _ = thread::Builder::new()
-                        .name("codex-tray-cli-install".to_owned())
-                        .spawn(move || match install_provider_cli(provider) {
-                            Ok(()) => controller.refresh(),
-                            Err(_) => {
-                                let _ = install_proxy.send_event(UserEvent::Monitor(
-                                    MonitorUpdate::Error {
-                                        provider,
-                                        message: format!(
-                                            "Falha ao instalar `{package}` via npm. Execute `npm install -g {package}` no terminal."
-                                        ),
-                                    },
-                                ));
-                            }
-                        });
-                }
-            }
-            Event::UserEvent(UserEvent::Menu(event)) if event.id() == refresh_item.id() => {
-                let status = format!("Atualizando uso de {}…", active_provider.display_name());
-                status_item.set_text(&status);
-                monitor.refresh();
-            }
-            Event::UserEvent(UserEvent::Menu(event)) if event.id() == logs_item.id() => {
-                open_log_file();
-            }
-            Event::UserEvent(UserEvent::Menu(event)) => {
-                if let Some(&(selected, _)) = provider_items
-                    .iter()
-                    .find(|(_, item)| event.id() == item.id())
-                {
-                    active_provider = selected;
-                    install_item.set_enabled(false);
-                    for (provider, item) in &provider_items {
-                        item.set_checked(*provider == active_provider);
+            Event::UserEvent(UserEvent::Monitor(MonitorUpdate::Error { provider, message })) => {
+                if let Some(entry) = trays.get(&provider) {
+                    eprintln!(
+                        "[Codex Tray] Erro ao consultar uso ({}): {message}",
+                        provider.display_name()
+                    );
+                    if let Some(pkg) = provider.default_cli_package().filter(|pkg| {
+                        message.contains(pkg) && message.contains("não foi encontrado")
+                    }) {
+                        entry.install_item.set_text(format!("Instalar {pkg} (npm)"));
+                        entry.install_item.set_enabled(true);
+                    } else {
+                        entry.install_item.set_enabled(false);
                     }
-                    let status = format!("Consultando uso de {}…", active_provider.display_name());
-                    status_item.set_text(&status);
-                    let tooltip =
-                        format!("Codex Tray — {}\n{status}", active_provider.display_name());
-                    if let Err(error) = tray.set_tooltip(Some(&tooltip)) {
+                    entry.status_item.set_text(&message);
+                    let tooltip = format!("Codex Tray — {}\n{message}", provider.display_name());
+                    if let Err(error) = entry.tray.set_tooltip(Some(&tooltip)) {
                         eprintln!("[Codex Tray] Erro ao atualizar tooltip: {error}");
                     }
-                    if let Err(error) = tray.set_icon(Some(usage_icon("—", "—"))) {
+                    if let Err(error) = entry
+                        .tray
+                        .set_icon(Some(usage_icon("!", "!", provider, true)))
+                    {
                         eprintln!("[Codex Tray] Erro ao atualizar ícone: {error}");
                     }
-                    monitor.set_provider(active_provider);
+                }
+            }
+            Event::UserEvent(UserEvent::Menu(event)) => {
+                let Some(action) = resolve_menu_action(&trays, &event) else {
+                    return;
+                };
+                match action {
+                    MenuAction::Quit => {
+                        trays.clear();
+                        *control_flow = ControlFlow::Exit;
+                    }
+                    MenuAction::Logs => open_log_file(),
+                    MenuAction::Refresh(provider) => {
+                        if let Some(entry) = trays.get(&provider) {
+                            let status =
+                                format!("Atualizando uso de {}…", provider.display_name());
+                            entry.status_item.set_text(&status);
+                            entry.monitor.refresh();
+                        }
+                    }
+                    MenuAction::Install(provider) => {
+                        if let Some(entry) = trays.get(&provider)
+                            && let Some(package) = provider.default_cli_package()
+                        {
+                            entry.install_item.set_enabled(false);
+                            entry
+                                .status_item
+                                .set_text(format!("Instalando {package} via npm…"));
+                            let controller = entry.monitor.controller();
+                            let install_proxy = event_proxy.clone();
+                            let _ = thread::Builder::new()
+                                .name("codex-tray-cli-install".to_owned())
+                                .spawn(move || match install_provider_cli(provider) {
+                                    Ok(()) => controller.refresh(),
+                                    Err(_) => {
+                                        let _ = install_proxy.send_event(UserEvent::Monitor(
+                                            MonitorUpdate::Error {
+                                                provider,
+                                                message: format!(
+                                                    "Falha ao instalar `{package}` via npm. Execute `npm install -g {package}` no terminal."
+                                                ),
+                                            },
+                                        ));
+                                    }
+                                });
+                        }
+                    }
+                    MenuAction::ToggleProvider(target) => {
+                        if let Some(next_active) =
+                            toggle_provider_selection(&active_providers, target)
+                        {
+                            let toggled_ok = if trays.remove(&target).is_some() {
+                                log_info(&format!("disabling provider icon: {}", target.id()));
+                                true
+                            } else {
+                                log_info(&format!("enabling provider icon: {}", target.id()));
+                                match ProviderTray::new(
+                                    target,
+                                    &next_active,
+                                    &base_config,
+                                    &event_proxy,
+                                ) {
+                                    Ok(entry) => {
+                                        trays.insert(target, entry);
+                                        true
+                                    }
+                                    Err(error) => {
+                                        eprintln!(
+                                            "[Codex Tray] Erro ao criar ícone de {}: {error}",
+                                            target.display_name()
+                                        );
+                                        false
+                                    }
+                                }
+                            };
+
+                            if toggled_ok {
+                                active_providers = next_active;
+                                if let Some(path) = &base_config.config_path {
+                                    let _ = save_persisted_providers(path, &active_providers);
+                                }
+                            }
+                        }
+
+                        for entry in trays.values() {
+                            entry.sync_provider_menu(&active_providers);
+                        }
+                    }
                 }
             }
             _ => {}
@@ -234,20 +357,34 @@ fn apply_snapshot(
         eprintln!("[Codex Tray] Erro ao atualizar tooltip: {error}");
     }
     let (five_hours, weekly) = snapshot.icon_usage_rows();
-    if let Err(error) = tray.set_icon(Some(usage_icon(&five_hours, &weekly))) {
+    if let Err(error) = tray.set_icon(Some(usage_icon(&five_hours, &weekly, provider, false))) {
         eprintln!("[Codex Tray] Erro ao atualizar ícone: {error}");
     }
 }
 
-fn usage_icon(top: &str, bottom: &str) -> Icon {
+fn provider_color(provider: BackendProvider) -> [u8; 4] {
+    match provider {
+        BackendProvider::Codex => [255, 255, 255, 255],
+        BackendProvider::Claude => [255, 155, 66, 255],
+        BackendProvider::CommandCode => [100, 210, 255, 255],
+        BackendProvider::Antigravity => [255, 225, 70, 255],
+    }
+}
+
+fn usage_icon(top: &str, bottom: &str, provider: BackendProvider, failed: bool) -> Icon {
     let mut rgba = vec![0; 32 * 32 * 4];
-    draw_icon_row(&mut rgba, top, 1);
-    draw_icon_row(&mut rgba, bottom, 17);
+    let color = if failed {
+        [255, 80, 80, 255]
+    } else {
+        provider_color(provider)
+    };
+    draw_icon_row(&mut rgba, top, 1, color);
+    draw_icon_row(&mut rgba, bottom, 17, color);
 
     Icon::from_rgba(rgba, 32, 32).expect("generated tray icon is valid")
 }
 
-fn draw_icon_row(rgba: &mut [u8], text: &str, start_y: usize) {
+fn draw_icon_row(rgba: &mut [u8], text: &str, start_y: usize, color: [u8; 4]) {
     let glyphs: Vec<[u8; 5]> = text.chars().map(glyph).collect();
     let (scale_x, glyph_stride) = row_layout(glyphs.len());
     let layout = (scale_x, 3, glyph_stride);
@@ -262,14 +399,7 @@ fn draw_icon_row(rgba: &mut [u8], text: &str, start_y: usize) {
         layout,
         [0, 0, 0, 220],
     );
-    draw_glyphs(
-        rgba,
-        &glyphs,
-        start_x,
-        start_y,
-        layout,
-        [255, 255, 255, 255],
-    );
+    draw_glyphs(rgba, &glyphs, start_x, start_y, layout, color);
 }
 
 fn row_layout(glyph_count: usize) -> (usize, usize) {

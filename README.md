@@ -189,9 +189,12 @@ Referência: [perfis e otimizações do Cargo](https://doc.rust-lang.org/cargo/r
 
 ## Configuração
 
-### Seleção e persistência de provedor
+### Seleção e persistência de provedores
 
-Clique com o botão direito no ícone da bandeja e abra o submenu **Provedor** para alternar em tempo real entre **Codex** (padrão), **Claude**, **Command Code** e **Antigravity**.
+Clique com o botão direito em qualquer ícone da bandeja e abra o submenu **Provedores** para ativar ou desativar provedores em tempo real (**Codex**, **Claude**, **Command Code** e **Antigravity**).
+
+- É possível manter **de 1 até 3 provedores ativos simultaneamente**, no mesmo processo, com um ícone próprio na bandeja (e cor distinta) para cada provedor ativo.
+- O último provedor ativo não pode ser desmarcado; ao atingir 3 ativos, desmarque um antes de ativar o quarto.
 
 A escolha é salva automaticamente em disco no arquivo `config.json` para ser restaurada após reiniciar o computador:
 
@@ -201,9 +204,10 @@ A escolha é salva automaticamente em disco no arquivo `config.json` para ser re
 
 Ordem de precedência na inicialização:
 
-1. Variável `CODEX_TRAY_PROVIDER` (`codex`, `claude`, `command-code` ou `antigravity`), quando definida e válida.
-2. Provedor salvo em `config.json`.
-3. `codex` (padrão).
+1. Variável `CODEX_TRAY_PROVIDERS` (lista separada por vírgula com até 3 valores válidos, ex.: `codex,claude,antigravity`).
+2. Variável `CODEX_TRAY_PROVIDER` (`codex`, `claude`, `command-code` ou `antigravity`, também aceitando lista separada por vírgula), quando definida e válida.
+3. Provedores salvos em `config.json`.
+4. `codex` (padrão).
 
 ### Codex
 

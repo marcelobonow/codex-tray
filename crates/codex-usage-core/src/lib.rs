@@ -308,9 +308,80 @@ pub fn install_provider_cli(provider: BackendProvider) -> Result<(), CoreError> 
     }
 }
 
+pub const MAX_ACTIVE_PROVIDERS: usize = 3;
+
+pub fn normalize_providers(
+    providers: impl IntoIterator<Item = BackendProvider>,
+) -> Vec<BackendProvider> {
+    let mut normalized = Vec::new();
+    for provider in providers {
+        if !normalized.contains(&provider) {
+            normalized.push(provider);
+            if normalized.len() >= MAX_ACTIVE_PROVIDERS {
+                break;
+            }
+        }
+    }
+    if normalized.is_empty() {
+        normalized.push(BackendProvider::default());
+    }
+    normalized
+}
+
+pub fn parse_provider_list(value: &str) -> Vec<BackendProvider> {
+    let mut parsed = Vec::new();
+    for token in value.split([',', ';']) {
+        if let Some(provider) = BackendProvider::from_id(token)
+            && !parsed.contains(&provider)
+        {
+            parsed.push(provider);
+            if parsed.len() >= MAX_ACTIVE_PROVIDERS {
+                break;
+            }
+        }
+    }
+    parsed
+}
+
+pub fn can_toggle_provider(current: &[BackendProvider], target: BackendProvider) -> bool {
+    if current.contains(&target) {
+        current.len() > 1
+    } else {
+        current.len() < MAX_ACTIVE_PROVIDERS
+    }
+}
+
+pub fn toggle_provider_selection(
+    current: &[BackendProvider],
+    target: BackendProvider,
+) -> Option<Vec<BackendProvider>> {
+    let normalized = normalize_providers(current.iter().copied());
+    if normalized.contains(&target) {
+        if normalized.len() <= 1 {
+            return None;
+        }
+        Some(
+            normalized
+                .into_iter()
+                .filter(|&provider| provider != target)
+                .collect(),
+        )
+    } else {
+        if normalized.len() >= MAX_ACTIVE_PROVIDERS {
+            return None;
+        }
+        let mut next = normalized;
+        next.push(target);
+        Some(next)
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct PersistedConfig {
-    provider: BackendProvider,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider: Option<BackendProvider>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    providers: Vec<BackendProvider>,
 }
 
 pub fn default_config_path() -> Option<PathBuf> {
@@ -411,21 +482,33 @@ pub fn log_error(message: &str) {
     }
 }
 
-pub fn load_persisted_provider(path: &Path) -> Option<BackendProvider> {
+pub fn load_persisted_providers(path: &Path) -> Option<Vec<BackendProvider>> {
     let contents = fs::read_to_string(path).ok()?;
     let persisted: PersistedConfig = serde_json::from_str(&contents).ok()?;
-    Some(persisted.provider)
+    if !persisted.providers.is_empty() {
+        Some(normalize_providers(persisted.providers))
+    } else {
+        persisted.provider.map(|provider| vec![provider])
+    }
 }
 
-pub fn save_persisted_provider(path: &Path, provider: BackendProvider) -> io::Result<()> {
+pub fn load_persisted_provider(path: &Path) -> Option<BackendProvider> {
+    load_persisted_providers(path).and_then(|providers| providers.into_iter().next())
+}
+
+pub fn save_persisted_providers(path: &Path, providers: &[BackendProvider]) -> io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
 
-    let payload =
-        serde_json::to_vec_pretty(&PersistedConfig { provider }).map_err(io::Error::other)?;
+    let normalized = normalize_providers(providers.iter().copied());
+    let payload = serde_json::to_vec_pretty(&PersistedConfig {
+        provider: normalized.first().copied(),
+        providers: normalized,
+    })
+    .map_err(io::Error::other)?;
 
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     let tmp_id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -455,9 +538,14 @@ pub fn save_persisted_provider(path: &Path, provider: BackendProvider) -> io::Re
     Ok(())
 }
 
+pub fn save_persisted_provider(path: &Path, provider: BackendProvider) -> io::Result<()> {
+    save_persisted_providers(path, &[provider])
+}
+
 #[derive(Debug, Clone)]
 pub struct MonitorConfig {
     pub provider: BackendProvider,
+    pub providers: Vec<BackendProvider>,
     pub config_path: Option<PathBuf>,
     pub codex_binary: OsString,
     pub poll_interval: Duration,
@@ -465,17 +553,43 @@ pub struct MonitorConfig {
     pub request_timeout: Duration,
 }
 
+impl MonitorConfig {
+    pub fn active_providers(&self) -> Vec<BackendProvider> {
+        if self.providers.is_empty() {
+            vec![self.provider]
+        } else {
+            normalize_providers(self.providers.iter().copied())
+        }
+    }
+
+    pub fn for_provider(&self, provider: BackendProvider) -> Self {
+        let mut cloned = self.clone();
+        cloned.provider = provider;
+        cloned.providers = vec![provider];
+        cloned
+    }
+}
+
 impl Default for MonitorConfig {
     fn default() -> Self {
         let config_path = default_config_path();
-        let provider = std::env::var("CODEX_TRAY_PROVIDER")
+        let providers = std::env::var("CODEX_TRAY_PROVIDERS")
             .ok()
-            .and_then(|value| BackendProvider::from_id(&value))
-            .or_else(|| config_path.as_deref().and_then(load_persisted_provider))
-            .unwrap_or_default();
+            .map(|value| parse_provider_list(&value))
+            .filter(|list| !list.is_empty())
+            .or_else(|| {
+                std::env::var("CODEX_TRAY_PROVIDER")
+                    .ok()
+                    .map(|value| parse_provider_list(&value))
+                    .filter(|list| !list.is_empty())
+            })
+            .or_else(|| config_path.as_deref().and_then(load_persisted_providers))
+            .unwrap_or_else(|| vec![BackendProvider::default()]);
+        let provider = providers[0];
 
         Self {
             provider,
+            providers,
             config_path,
             codex_binary: default_codex_binary(),
             poll_interval: interval_from_environment(

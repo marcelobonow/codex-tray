@@ -1,6 +1,7 @@
 #[cfg(target_os = "linux")]
 mod linux {
     use std::{
+        collections::HashMap,
         error::Error,
         process::{Command, Stdio},
         sync::mpsc,
@@ -10,17 +11,26 @@ mod linux {
 
     use codex_usage_core::{
         BackendProvider, MonitorConfig, MonitorUpdate, UsageMonitor, UsageMonitorController,
-        UsageSnapshot, default_log_path, install_provider_cli, log_info,
+        UsageSnapshot, can_toggle_provider, default_log_path, install_provider_cli, log_info,
+        save_persisted_providers, toggle_provider_selection,
     };
     use ksni::{
         Status, ToolTip,
         blocking::TrayMethods,
-        menu::{MenuItem, RadioGroup, RadioItem, StandardItem, SubMenu},
+        menu::{CheckmarkItem, MenuItem, StandardItem, SubMenu},
     };
+
+    #[derive(Debug)]
+    enum AppEvent {
+        Monitor(MonitorUpdate),
+        ToggleProvider(BackendProvider),
+        Quit,
+    }
 
     #[derive(Debug)]
     struct KdeTray {
         provider: BackendProvider,
+        active_providers: Vec<BackendProvider>,
         status_lines: Vec<String>,
         tooltip: String,
         icon_rows: (String, String),
@@ -28,7 +38,7 @@ mod linux {
         missing_cli: Option<&'static str>,
         installing_cli: bool,
         monitor: UsageMonitorController,
-        updates: mpsc::Sender<MonitorUpdate>,
+        events: mpsc::Sender<AppEvent>,
     }
 
     impl KdeTray {
@@ -62,17 +72,6 @@ mod linux {
             self.installing_cli = false;
         }
 
-        fn select_provider(&mut self, next: BackendProvider) {
-            self.provider = next;
-            self.icon_rows = ("—".into(), "—".into());
-            self.failed = false;
-            self.missing_cli = None;
-            self.installing_cli = false;
-            self.status_lines = vec![format!("Consultando uso de {}…", next.display_name())];
-            self.tooltip = format!("Codex Tray — {}\nConsultando uso…", next.display_name());
-            self.monitor.set_provider(next);
-        }
-
         fn start_cli_install(&mut self, package: &'static str) {
             if self.installing_cli {
                 return;
@@ -86,18 +85,18 @@ mod linux {
             );
 
             let monitor = self.monitor.clone();
-            let updates = self.updates.clone();
+            let events = self.events.clone();
             let _ = thread::Builder::new()
                 .name("codex-tray-cli-install".to_owned())
                 .spawn(move || match install_provider_cli(provider) {
                     Ok(()) => monitor.refresh(),
                     Err(_) => {
-                        let _ = updates.send(MonitorUpdate::Error {
+                        let _ = events.send(AppEvent::Monitor(MonitorUpdate::Error {
                             provider,
                             message: format!(
                                 "Falha ao instalar `{package}` via npm. Execute `npm install -g {package}` no terminal."
                             ),
-                        });
+                        }));
                     }
                 });
         }
@@ -107,7 +106,7 @@ mod linux {
         const MENU_ON_ACTIVATE: bool = true;
 
         fn id(&self) -> String {
-            "codex-tray-kde".into()
+            format!("codex-tray-kde-{}", self.provider.id())
         }
 
         fn title(&self) -> String {
@@ -122,6 +121,7 @@ mod linux {
             vec![usage_icon(
                 &self.icon_rows.0,
                 &self.icon_rows.1,
+                self.provider,
                 self.failed,
             )]
         }
@@ -145,11 +145,6 @@ mod linux {
         }
 
         fn menu(&self) -> Vec<MenuItem<Self>> {
-            let selected = BackendProvider::ALL
-                .iter()
-                .position(|&provider| provider == self.provider)
-                .unwrap_or(0);
-
             let mut items: Vec<MenuItem<Self>> = self
                 .status_lines
                 .iter()
@@ -186,6 +181,22 @@ mod linux {
                 );
             }
 
+            let provider_toggles: Vec<MenuItem<Self>> = BackendProvider::ALL
+                .iter()
+                .map(|&candidate| {
+                    CheckmarkItem {
+                        label: candidate.display_name().into(),
+                        enabled: can_toggle_provider(&self.active_providers, candidate),
+                        checked: self.active_providers.contains(&candidate),
+                        activate: Box::new(move |tray: &mut Self| {
+                            let _ = tray.events.send(AppEvent::ToggleProvider(candidate));
+                        }),
+                        ..Default::default()
+                    }
+                    .into()
+                })
+                .collect();
+
             items.extend([
                 StandardItem {
                     label: "Atualizar agora".into(),
@@ -200,26 +211,8 @@ mod linux {
                 }
                 .into(),
                 SubMenu {
-                    label: "Provedor".into(),
-                    submenu: vec![
-                        RadioGroup {
-                            selected,
-                            select: Box::new(|tray: &mut Self, index: usize| {
-                                let Some(&next) = BackendProvider::ALL.get(index) else {
-                                    return;
-                                };
-                                tray.select_provider(next);
-                            }),
-                            options: BackendProvider::ALL
-                                .iter()
-                                .map(|provider| RadioItem {
-                                    label: provider.display_name().into(),
-                                    ..Default::default()
-                                })
-                                .collect(),
-                        }
-                        .into(),
-                    ],
+                    label: "Provedores".into(),
+                    submenu: provider_toggles,
                     ..Default::default()
                 }
                 .into(),
@@ -234,7 +227,9 @@ mod linux {
                 StandardItem {
                     label: "Sair".into(),
                     icon_name: "application-exit".into(),
-                    activate: Box::new(|_| std::process::exit(0)),
+                    activate: Box::new(|tray: &mut Self| {
+                        let _ = tray.events.send(AppEvent::Quit);
+                    }),
                     ..Default::default()
                 }
                 .into(),
@@ -256,44 +251,125 @@ mod linux {
         }
     }
 
-    pub fn run() -> Result<(), Box<dyn Error>> {
-        let (updates, receiver) = mpsc::channel();
-        let config = MonitorConfig::default();
-        let initial_provider = config.provider;
-        let monitor_updates = updates.clone();
-        let monitor = UsageMonitor::start(config, move |update| {
-            let _ = monitor_updates.send(update);
+    fn spawn_provider_tray(
+        provider: BackendProvider,
+        active_providers: &[BackendProvider],
+        base_config: &MonitorConfig,
+        events: &mpsc::Sender<AppEvent>,
+    ) -> Result<(ksni::blocking::Handle<KdeTray>, UsageMonitor), Box<dyn Error>> {
+        let monitor_events = events.clone();
+        let monitor = UsageMonitor::start(base_config.for_provider(provider), move |update| {
+            let _ = monitor_events.send(AppEvent::Monitor(update));
         })?;
         let tray = KdeTray {
-            provider: initial_provider,
-            status_lines: vec![format!(
-                "Consultando uso de {}…",
-                initial_provider.display_name()
-            )],
-            tooltip: format!(
-                "Codex Tray — {}\nConsultando uso…",
-                initial_provider.display_name()
-            ),
+            provider,
+            active_providers: active_providers.to_vec(),
+            status_lines: vec![format!("Consultando uso de {}…", provider.display_name())],
+            tooltip: format!("Codex Tray — {}\nConsultando uso…", provider.display_name()),
             icon_rows: ("—".into(), "—".into()),
             failed: false,
             missing_cli: None,
             installing_cli: false,
             monitor: monitor.controller(),
-            updates,
+            events: events.clone(),
         };
         let handle = tray.spawn()?;
+        Ok((handle, monitor))
+    }
 
-        for update in receiver {
-            handle.update(|tray| tray.apply_update(update));
+    pub fn run() -> Result<(), Box<dyn Error>> {
+        let (events, receiver) = mpsc::channel();
+        let base_config = MonitorConfig::default();
+        let mut active_providers = base_config.active_providers();
+        let mut trays: HashMap<BackendProvider, (ksni::blocking::Handle<KdeTray>, UsageMonitor)> =
+            HashMap::new();
+
+        for &provider in &active_providers {
+            let entry = spawn_provider_tray(provider, &active_providers, &base_config, &events)?;
+            trays.insert(provider, entry);
+        }
+
+        for event in receiver {
+            match event {
+                AppEvent::Monitor(update) => {
+                    let provider = match &update {
+                        MonitorUpdate::Snapshot { provider, .. }
+                        | MonitorUpdate::Error { provider, .. } => *provider,
+                    };
+                    if let Some((handle, _)) = trays.get(&provider) {
+                        handle.update(|tray| tray.apply_update(update));
+                    }
+                }
+                AppEvent::ToggleProvider(target) => {
+                    let Some(next_active) = toggle_provider_selection(&active_providers, target)
+                    else {
+                        continue;
+                    };
+
+                    let toggled_ok = if let Some((handle, mut monitor)) = trays.remove(&target) {
+                        log_info(&format!("disabling provider icon: {}", target.id()));
+                        let _ = handle.shutdown();
+                        monitor.stop();
+                        true
+                    } else {
+                        log_info(&format!("enabling provider icon: {}", target.id()));
+                        match spawn_provider_tray(target, &next_active, &base_config, &events) {
+                            Ok(entry) => {
+                                trays.insert(target, entry);
+                                true
+                            }
+                            Err(error) => {
+                                eprintln!(
+                                    "[Codex Tray] Erro ao criar ícone de {}: {error}",
+                                    target.display_name()
+                                );
+                                false
+                            }
+                        }
+                    };
+
+                    if toggled_ok {
+                        active_providers = next_active;
+                        if let Some(path) = &base_config.config_path {
+                            let _ = save_persisted_providers(path, &active_providers);
+                        }
+                        for (handle, _) in trays.values() {
+                            let updated = active_providers.clone();
+                            handle.update(|tray| tray.active_providers = updated);
+                        }
+                    }
+                }
+                AppEvent::Quit => {
+                    for (_, (handle, mut monitor)) in trays.drain() {
+                        let _ = handle.shutdown();
+                        monitor.stop();
+                    }
+                    break;
+                }
+            }
         }
 
         Ok(())
     }
 
-    fn usage_icon(top: &str, bottom: &str, failed: bool) -> ksni::Icon {
+    fn provider_color(provider: BackendProvider) -> [u8; 4] {
+        match provider {
+            BackendProvider::Codex => [255, 255, 255, 255],
+            BackendProvider::Claude => [255, 155, 66, 255],
+            BackendProvider::CommandCode => [100, 210, 255, 255],
+            BackendProvider::Antigravity => [255, 225, 70, 255],
+        }
+    }
+
+    fn usage_icon(top: &str, bottom: &str, provider: BackendProvider, failed: bool) -> ksni::Icon {
         let mut rgba = vec![0; 32 * 32 * 4];
-        draw_icon_row(&mut rgba, top, 1, failed);
-        draw_icon_row(&mut rgba, bottom, 17, failed);
+        let color = if failed {
+            [255, 80, 80, 255]
+        } else {
+            provider_color(provider)
+        };
+        draw_icon_row(&mut rgba, top, 1, color);
+        draw_icon_row(&mut rgba, bottom, 17, color);
 
         for pixel in rgba.chunks_exact_mut(4) {
             pixel.rotate_right(1);
@@ -306,7 +382,7 @@ mod linux {
         }
     }
 
-    fn draw_icon_row(rgba: &mut [u8], text: &str, start_y: usize, failed: bool) {
+    fn draw_icon_row(rgba: &mut [u8], text: &str, start_y: usize, color: [u8; 4]) {
         let glyphs: Vec<[u8; 5]> = text.chars().map(glyph).collect();
         let (scale_x, glyph_stride) = row_layout(glyphs.len());
         let layout = (scale_x, 3, glyph_stride);
@@ -321,18 +397,7 @@ mod linux {
             layout,
             [0, 0, 0, 220],
         );
-        draw_glyphs(
-            rgba,
-            &glyphs,
-            start_x,
-            start_y,
-            layout,
-            if failed {
-                [255, 80, 80, 255]
-            } else {
-                [255, 255, 255, 255]
-            },
-        );
+        draw_glyphs(rgba, &glyphs, start_x, start_y, layout, color);
     }
 
     fn row_layout(glyph_count: usize) -> (usize, usize) {
@@ -404,9 +469,12 @@ mod linux {
             }
         }
 
-        fn make_test_tray(provider: BackendProvider) -> (KdeTray, UsageMonitor) {
+        fn make_test_tray(
+            provider: BackendProvider,
+        ) -> (KdeTray, UsageMonitor, mpsc::Receiver<AppEvent>) {
             let config = MonitorConfig {
                 provider,
+                providers: vec![provider],
                 config_path: None,
                 poll_interval: Duration::from_secs(60),
                 retry_interval: Duration::from_secs(60),
@@ -416,9 +484,10 @@ mod linux {
             let monitor =
                 UsageMonitor::start_with_factory(config, |_, _| Ok(Box::new(NoopBackend)), |_| {})
                     .expect("test monitor should start");
-            let (updates, _rx) = mpsc::channel();
+            let (events, rx) = mpsc::channel();
             let tray = KdeTray {
                 provider,
+                active_providers: vec![provider],
                 status_lines: vec![format!("Consultando uso de {}…", provider.display_name())],
                 tooltip: format!("Codex Tray — {}\nConsultando uso…", provider.display_name()),
                 icon_rows: ("—".into(), "—".into()),
@@ -426,9 +495,9 @@ mod linux {
                 missing_cli: None,
                 installing_cli: false,
                 monitor: monitor.controller(),
-                updates,
+                events,
             };
-            (tray, monitor)
+            (tray, monitor, rx)
         }
 
         fn sample_snapshot(primary_used: f64, secondary_used: f64) -> UsageSnapshot {
@@ -453,7 +522,8 @@ mod linux {
 
         #[test]
         fn apply_update_ignores_stale_provider_and_applies_active_provider() {
-            let (mut tray, mut monitor) = make_test_tray(BackendProvider::Codex);
+            let (mut tray, mut monitor, _rx) = make_test_tray(BackendProvider::Codex);
+            assert_eq!(tray.id(), "codex-tray-kde-codex");
 
             tray.apply_update(MonitorUpdate::Snapshot {
                 provider: BackendProvider::Claude,
@@ -490,37 +560,8 @@ mod linux {
         }
 
         #[test]
-        fn select_provider_resets_state_and_updates_menu_selection() {
-            let (mut tray, mut monitor) = make_test_tray(BackendProvider::Codex);
-            tray.failed = true;
-            tray.icon_rows = ("!".into(), "!".into());
-
-            tray.select_provider(BackendProvider::CommandCode);
-
-            assert_eq!(tray.provider, BackendProvider::CommandCode);
-            assert_eq!(tray.icon_rows, ("—".into(), "—".into()));
-            assert!(!tray.failed);
-            assert_eq!(tray.status_lines, vec!["Consultando uso de Command Code…"]);
-            assert_eq!(tray.tool_tip().title, "Codex Tray — Command Code");
-
-            let menu = tray.menu();
-            assert_eq!(menu.len(), 6);
-            let MenuItem::SubMenu(submenu) = &menu[2] else {
-                panic!("expected SubMenu for Provedor");
-            };
-            assert_eq!(submenu.label, "Provedor");
-            let MenuItem::RadioGroup(group) = &submenu.submenu[0] else {
-                panic!("expected RadioGroup inside Provedor submenu");
-            };
-            assert_eq!(group.selected, 2);
-            assert_eq!(group.options.len(), BackendProvider::ALL.len());
-
-            monitor.stop();
-        }
-
-        #[test]
         fn apply_update_handles_error_for_active_and_stale_providers() {
-            let (mut tray, mut monitor) = make_test_tray(BackendProvider::Codex);
+            let (mut tray, mut monitor, _rx) = make_test_tray(BackendProvider::Codex);
 
             tray.apply_update(MonitorUpdate::Snapshot {
                 provider: BackendProvider::Codex,
@@ -573,8 +614,8 @@ mod linux {
         }
 
         #[test]
-        fn menu_provider_submenu_lists_all_providers_and_radio_callback_switches() {
-            let (mut tray, mut monitor) = make_test_tray(BackendProvider::Codex);
+        fn menu_provider_submenu_uses_toggles_and_enforces_limits() {
+            let (mut tray, mut monitor, rx) = make_test_tray(BackendProvider::Codex);
 
             let menu = tray.menu();
             assert_eq!(menu.len(), 6);
@@ -591,55 +632,56 @@ mod linux {
             assert_eq!(refresh_item.label, "Atualizar agora");
 
             let MenuItem::SubMenu(submenu) = &menu[2] else {
-                panic!("expected SubMenu for Provedor");
+                panic!("expected SubMenu for Provedores");
             };
-            assert_eq!(submenu.label, "Provedor");
-            let MenuItem::RadioGroup(group) = &submenu.submenu[0] else {
-                panic!("expected RadioGroup inside Provedor submenu");
-            };
-            assert_eq!(group.selected, 0);
-            let labels: Vec<&str> = group.options.iter().map(|opt| opt.label.as_str()).collect();
-            assert_eq!(
-                labels,
-                vec!["Codex", "Claude", "Command Code", "Antigravity"]
-            );
+            assert_eq!(submenu.label, "Provedores");
+            assert_eq!(submenu.submenu.len(), BackendProvider::ALL.len());
 
-            let MenuItem::Standard(logs_item) = &menu[3] else {
-                panic!("expected logs StandardItem");
+            // With only Codex active, Codex is checked & disabled; Claude is unchecked & enabled
+            let MenuItem::Checkmark(codex_item) = &submenu.submenu[0] else {
+                panic!("expected CheckmarkItem for Codex");
             };
-            assert_eq!(logs_item.label, "Abrir logs");
+            assert_eq!(codex_item.label, "Codex");
+            assert!(codex_item.checked);
+            assert!(!codex_item.enabled);
 
-            assert!(matches!(menu[4], MenuItem::Separator));
-            let MenuItem::Standard(quit_item) = &menu[5] else {
-                panic!("expected quit StandardItem");
+            let MenuItem::Checkmark(claude_item) = &submenu.submenu[1] else {
+                panic!("expected CheckmarkItem for Claude");
             };
-            assert_eq!(quit_item.label, "Sair");
+            assert_eq!(claude_item.label, "Claude");
+            assert!(!claude_item.checked);
+            assert!(claude_item.enabled);
 
-            // Selecting an out-of-bounds index is a safe no-op
-            (group.select)(&mut tray, 99);
-            assert_eq!(tray.provider, BackendProvider::Codex);
+            // Activating Claude emits AppEvent::ToggleProvider(Claude)
+            (claude_item.activate)(&mut tray);
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(AppEvent::ToggleProvider(BackendProvider::Claude))
+            ));
 
-            // Selecting Claude via RadioGroup callback updates active provider and state
-            (group.select)(&mut tray, 1);
-            assert_eq!(tray.provider, BackendProvider::Claude);
-            assert_eq!(tray.status_lines, vec!["Consultando uso de Claude…"]);
-            assert_eq!(tray.tool_tip().title, "Codex Tray — Claude");
-
-            let updated_menu = tray.menu();
-            let MenuItem::SubMenu(updated_submenu) = &updated_menu[2] else {
-                panic!("expected SubMenu for Provedor");
+            // With 3 active providers, the 4th unchecked provider is disabled
+            tray.active_providers = vec![
+                BackendProvider::Codex,
+                BackendProvider::Claude,
+                BackendProvider::Antigravity,
+            ];
+            let capped_menu = tray.menu();
+            let MenuItem::SubMenu(capped_submenu) = &capped_menu[2] else {
+                panic!("expected SubMenu for Provedores");
             };
-            let MenuItem::RadioGroup(updated_group) = &updated_submenu.submenu[0] else {
-                panic!("expected RadioGroup inside Provedor submenu");
+            let MenuItem::Checkmark(cmd_code_item) = &capped_submenu.submenu[2] else {
+                panic!("expected CheckmarkItem for Command Code");
             };
-            assert_eq!(updated_group.selected, 1);
+            assert_eq!(cmd_code_item.label, "Command Code");
+            assert!(!cmd_code_item.checked);
+            assert!(!cmd_code_item.enabled);
 
             monitor.stop();
         }
 
         #[test]
         fn multi_group_snapshot_shows_gemini_in_preview_and_all_groups_in_menu() {
-            let (mut tray, mut monitor) = make_test_tray(BackendProvider::Antigravity);
+            let (mut tray, mut monitor, _rx) = make_test_tray(BackendProvider::Antigravity);
             let snapshot = UsageSnapshot {
                 buckets: vec![
                     UsageBucket {
