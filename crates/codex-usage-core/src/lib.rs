@@ -1489,13 +1489,20 @@ fn parse_claude_usage_line(
         return Err(invalid());
     }
 
-    let (_, reset) = rest.split_once("resets").ok_or_else(invalid)?;
-    let reset = reset.split('(').next().unwrap_or_default().trim();
-    let resets_at = parse_claude_reset_time(reset, now, utc_offset_secs).ok_or_else(invalid)?;
+    let window_duration = Duration::from_secs(duration_mins * 60);
+    // An unstarted window (e.g. `Current session: 0% used`) has no `resets` part;
+    // it would only start on the next request, so assume a full window from now.
+    let resets_at = match rest.split_once("resets") {
+        Some((_, reset)) => {
+            let reset = reset.split('(').next().unwrap_or_default().trim();
+            parse_claude_reset_time(reset, now, utc_offset_secs).ok_or_else(invalid)?
+        }
+        None => now + window_duration,
+    };
 
     Ok(UsageWindow {
         used_percent,
-        window_duration: Duration::from_secs(duration_mins * 60),
+        window_duration,
         resets_at,
     })
 }
@@ -2424,6 +2431,23 @@ mod tests {
             secondary.resets_at,
             parse_iso8601_utc("2026-12-01T06:00:00Z").unwrap()
         );
+    }
+
+    #[test]
+    fn parses_claude_usage_text_without_session_reset() {
+        let text = "Current session: 0% used\nCurrent week (all models): 19% used · resets Dec 1, 3am (America/Sao_Paulo)";
+        let now = parse_iso8601_utc("2026-11-30T20:00:00Z").unwrap();
+
+        let snapshot =
+            parse_claude_usage_text(BackendProvider::Claude, text, now, -3 * 3600).unwrap();
+        let bucket = &snapshot.buckets[0];
+
+        assert_eq!(bucket.primary.used_percent, 0.0);
+        assert_eq!(
+            bucket.primary.resets_at,
+            now + Duration::from_secs(300 * 60)
+        );
+        assert_eq!(bucket.secondary.as_ref().unwrap().used_percent, 19.0);
     }
 
     #[test]
