@@ -1,0 +1,3 @@
+[alias]
+build-win = "build --locked --profile optimized -p codex-tray-windows --target x86_64-pc-windows-msvc"
+build-kde = "build --locked --profile optimized -p codex-tray-kde --target x86_64-unknown-linux-gnu"

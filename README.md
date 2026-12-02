@@ -83,7 +83,7 @@ Também é possível configurar pelo terminal. Execute na raiz do repositório, 
 
 ```bash
 mkdir -p ~/.config/autostart
-tray_binary="$(pwd)/target/x86_64-unknown-linux-gnu/release/codex-tray-kde"
+tray_binary="$(pwd)/target/x86_64-unknown-linux-gnu/optimized/codex-tray-kde"
 cat > ~/.config/autostart/codex-tray.desktop <<EOF
 [Desktop Entry]
 Type=Application
@@ -107,7 +107,7 @@ Confira a [configuração do Codex CLI](#configuração) para que o aplicativo c
 
 Os targets abaixo são para processadores x86 de **64 bits (`x86_64`)**. Execute a build Windows no Windows 11 e a build KDE no Manjaro.
 
-Estes comandos usam Rust stable e priorizam o tamanho do executável: `opt-level=z`, LTO completo, uma unidade de geração de código, remoção de símbolos, ausência de informações de debug e abort em caso de panic. As variáveis sobrescrevem o perfil apenas no ambiente do comando, sem precisar editar o `Cargo.toml`.
+Estes comandos usam o perfil `optimized` do `Cargo.toml`, que prioriza o tamanho do executável: `opt-level=z`, LTO completo, uma unidade de geração de código, remoção de símbolos, ausência de informações de debug e abort em caso de panic. Os aliases `cargo build-win` e `cargo build-kde` ficam em `.cargo/config.toml`.
 
 ### Manjaro KDE — Bash
 
@@ -120,23 +120,16 @@ sudo pacman -S --needed base-devel
 Com Rust instalado via rustup:
 
 ```bash
-rustup target add --toolchain stable x86_64-unknown-linux-gnu
-CARGO_PROFILE_RELEASE_OPT_LEVEL=z \
-CARGO_PROFILE_RELEASE_LTO=fat \
-CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
-CARGO_PROFILE_RELEASE_STRIP=symbols \
-CARGO_PROFILE_RELEASE_DEBUG=0 \
-CARGO_PROFILE_RELEASE_PANIC=abort \
-CARGO_PROFILE_RELEASE_INCREMENTAL=false \
-cargo +stable build --locked --release -p codex-tray-kde --target x86_64-unknown-linux-gnu
+rustup target add x86_64-unknown-linux-gnu
+cargo build-kde
 ```
 
-Executável: `target/x86_64-unknown-linux-gnu/release/codex-tray-kde`.
+Executável: `target/x86_64-unknown-linux-gnu/optimized/codex-tray-kde`.
 
 Para consultar o tamanho em bytes:
 
 ```bash
-stat -c '%s bytes' target/x86_64-unknown-linux-gnu/release/codex-tray-kde
+stat -c '%s bytes' target/x86_64-unknown-linux-gnu/optimized/codex-tray-kde
 ```
 
 ### Windows 11 — PowerShell
@@ -144,44 +137,21 @@ stat -c '%s bytes' target/x86_64-unknown-linux-gnu/release/codex-tray-kde
 Com Rust instalado via rustup e as ferramentas MSVC indicadas nos pré-requisitos:
 
 ```powershell
-rustup target add --toolchain stable x86_64-pc-windows-msvc
-& {
-    $buildSettings = @{
-        CARGO_PROFILE_RELEASE_OPT_LEVEL = 'z'
-        CARGO_PROFILE_RELEASE_LTO = 'fat'
-        CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
-        CARGO_PROFILE_RELEASE_STRIP = 'symbols'
-        CARGO_PROFILE_RELEASE_DEBUG = '0'
-        CARGO_PROFILE_RELEASE_PANIC = 'abort'
-        CARGO_PROFILE_RELEASE_INCREMENTAL = 'false'
-    }
-    $previousSettings = @{}
-    try {
-        foreach ($name in $buildSettings.Keys) {
-            $previousSettings[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
-            [Environment]::SetEnvironmentVariable($name, $buildSettings[$name], 'Process')
-        }
-        cargo +stable build --locked --release -p codex-tray-windows --target x86_64-pc-windows-msvc
-    }
-    finally {
-        foreach ($name in $previousSettings.Keys) {
-            [Environment]::SetEnvironmentVariable($name, $previousSettings[$name], 'Process')
-        }
-    }
-}
+rustup target add x86_64-pc-windows-msvc
+cargo build-win
 ```
 
-Executável: `target\x86_64-pc-windows-msvc\release\codex-tray-windows.exe`.
+Executável: `target\x86_64-pc-windows-msvc\optimized\codex-tray-windows.exe`.
 
 Para consultar o tamanho em bytes:
 
 ```powershell
-(Get-Item .\target\x86_64-pc-windows-msvc\release\codex-tray-windows.exe).Length
+(Get-Item .\target\x86_64-pc-windows-msvc\optimized\codex-tray-windows.exe).Length
 ```
 
 ### Tamanho e RAM
 
-`z` é um ponto de partida para reduzir tamanho. Para encontrar o menor executável neste projeto, compare também com `s`, trocando o valor de `CARGO_PROFILE_RELEASE_OPT_LEVEL` e anotando o tamanho após cada build. A documentação do Cargo ressalta que `z` nem sempre produz um binário menor que `s`.
+`z` é um ponto de partida para reduzir tamanho. Para encontrar o menor executável neste projeto, compare também com `s`, trocando o valor de `opt-level` em `[profile.optimized]` no `Cargo.toml` e anotando o tamanho após cada build. A documentação do Cargo ressalta que `z` nem sempre produz um binário menor que `s`.
 
 Essas opções não garantem o menor consumo de RAM em execução. O aplicativo também inicia um processo `codex app-server`; para avaliar o consumo total, meça o tray e esse processo filho. LTO pode aumentar o consumo de RAM durante a compilação.
 
