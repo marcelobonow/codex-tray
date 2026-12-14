@@ -985,7 +985,16 @@ fn create_default_backend(
             "CODEX_TRAY_CLAUDE_CMD",
             "CODEX_TRAY_CLAUDE_USAGE_FILE",
             "claude-usage.json",
-            Some(("claude", &["-p", "/usage", "--output-format", "json"])),
+            Some((
+                "claude",
+                &[
+                    "-p",
+                    "/usage",
+                    "--output-format",
+                    "json",
+                    "--no-session-persistence",
+                ],
+            )),
             config.config_path.as_deref(),
         ))),
         BackendProvider::CommandCode => Ok(Box::new(JsonProviderBackend::new(
