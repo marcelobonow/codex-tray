@@ -26,6 +26,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 
+#[cfg(target_os = "windows")]
+mod windows_hidden;
+
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(60);
 const DEFAULT_RETRY_INTERVAL: Duration = Duration::from_secs(15);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -1146,6 +1149,19 @@ impl Drop for CodexAppServer {
     }
 }
 
+/// Extra environment for a provider's usage CLI.
+///
+/// `agy` starts `agy --bg-updater` with its own console when its update check is
+/// due (~15 min); Windows hands that console to Windows Terminal, which steals
+/// focus even though `agy` runs on the hidden desktop. `agy` only honors the
+/// lowercase value `true`.
+fn provider_cli_env(provider: BackendProvider) -> &'static [(&'static str, &'static str)] {
+    match provider {
+        BackendProvider::Antigravity => &[("AGY_CLI_DISABLE_AUTO_UPDATE", "true")],
+        _ => &[],
+    }
+}
+
 struct JsonProviderBackend {
     provider: BackendProvider,
     cmd_env: &'static str,
@@ -1211,38 +1227,56 @@ impl JsonProviderBackend {
         args: &[&str],
     ) -> Result<UsageSnapshot, CoreError> {
         let resolved_bin = resolve_node_cli_binary(binary_name);
-        let mut command = Command::new(&resolved_bin);
-        command
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        let extra_env = provider_cli_env(self.provider);
+        #[cfg(target_os = "windows")]
+        let output_result = windows_hidden::run_hidden_output(&resolved_bin, args, extra_env)
+            .or_else(|err| {
+                if err.kind() == io::ErrorKind::NotFound {
+                    return Err(err);
+                }
+                let mut command = Command::new(&resolved_bin);
+                command
+                    .args(args)
+                    .envs(extra_env.iter().copied())
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                command.creation_flags(CREATE_NO_WINDOW);
+                command.output()
+            });
 
-        #[cfg(unix)]
-        if let Some(node_directory) = Path::new(&resolved_bin)
-            .parent()
-            .filter(|directory| directory.join("node").is_file())
-        {
-            let mut paths = vec![node_directory.to_path_buf()];
-            paths.extend(
-                std::env::var_os("PATH")
-                    .into_iter()
-                    .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>()),
-            );
-            if let Ok(path) = std::env::join_paths(paths) {
-                command.env("PATH", path);
+        #[cfg(not(target_os = "windows"))]
+        let output_result = {
+            let mut command = Command::new(&resolved_bin);
+            command
+                .args(args)
+                .envs(extra_env.iter().copied())
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+
+            #[cfg(unix)]
+            if let Some(node_directory) = Path::new(&resolved_bin)
+                .parent()
+                .filter(|directory| directory.join("node").is_file())
+            {
+                let mut paths = vec![node_directory.to_path_buf()];
+                paths.extend(
+                    std::env::var_os("PATH")
+                        .into_iter()
+                        .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>()),
+                );
+                if let Ok(path) = std::env::join_paths(paths) {
+                    command.env("PATH", path);
+                }
             }
-        }
 
-        #[cfg(all(target_os = "windows", not(debug_assertions)))]
-        {
-            use std::os::windows::process::CommandExt;
+            command.output()
+        };
 
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NO_WINDOW);
-        }
-
-        let output = match command.output() {
+        let output = match output_result {
             Ok(output) => output,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 if let Some(path) = self.default_usage_file()
@@ -1328,6 +1362,7 @@ impl UsageBackend for JsonProviderBackend {
             };
 
             let output = command
+                .envs(provider_cli_env(self.provider).iter().copied())
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
