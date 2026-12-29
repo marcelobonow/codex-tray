@@ -1551,7 +1551,7 @@ fn parse_claude_usage_line(
     })
 }
 
-/// Parses `Nov 30, 8:20pm`, `Dec 1, 3am` or `8:20pm` (local time) into UTC.
+/// Parses `Nov 30, 8:20pm`, `Dec 1, 3am`, `Jan 5, 2027, 3am` or `8:20pm` (local time) into UTC.
 fn parse_claude_reset_time(
     input: &str,
     now: SystemTime,
@@ -1585,7 +1585,13 @@ fn parse_claude_reset_time(
 
     let local_secs = match date_part {
         Some(date) => {
-            let (month_name, day) = date.split_once(' ')?;
+            let (month_day, year) = match date.split_once(',') {
+                Some((month_day, year)) => {
+                    (month_day.trim(), Some(year.trim().parse::<i64>().ok()?))
+                }
+                None => (date, None),
+            };
+            let (month_name, day) = month_day.split_once(' ')?;
             let month = match month_name.trim().get(..3)?.to_ascii_lowercase().as_str() {
                 "jan" => 1,
                 "feb" => 2,
@@ -1602,13 +1608,21 @@ fn parse_claude_reset_time(
                 _ => return None,
             };
             let day: u32 = day.trim().parse().ok()?;
-            // The year is omitted: pick the candidate closest to now that is not in the past.
-            let approx_year = 1970 + local_now.div_euclid(31_556_952);
-            (approx_year - 1..=approx_year + 1)
-                .filter_map(|year| days_from_civil(year, month, day))
-                .map(|days| days * 86_400 + secs_of_day)
-                .filter(|candidate| *candidate >= local_now - 86_400)
-                .min()?
+            if let Some(year) = year {
+                // The year is only shown when it differs from the current one.
+                if !(1970..=9999).contains(&year) {
+                    return None;
+                }
+                days_from_civil(year, month, day)? * 86_400 + secs_of_day
+            } else {
+                // The year is omitted: pick the candidate closest to now that is not in the past.
+                let approx_year = 1970 + local_now.div_euclid(31_556_952);
+                (approx_year - 1..=approx_year + 1)
+                    .filter_map(|year| days_from_civil(year, month, day))
+                    .map(|days| days * 86_400 + secs_of_day)
+                    .filter(|candidate| *candidate >= local_now - 86_400)
+                    .min()?
+            }
         }
         None => {
             let today = local_now.div_euclid(86_400) * 86_400 + secs_of_day;
@@ -2500,6 +2514,22 @@ mod tests {
         assert_eq!(
             parse_claude_reset_time("Jan 2, 3am", now, 0),
             parse_iso8601_utc("2027-01-02T03:00:00Z")
+        );
+    }
+
+    #[test]
+    fn parses_claude_reset_time_with_explicit_year() {
+        let text = "Current session: 0% used\nCurrent week (all models): 1% used · resets Jan 5, 2027, 3am (America/Sao_Paulo)";
+        let now = parse_iso8601_utc("2026-12-29T12:00:00Z").unwrap();
+
+        let snapshot =
+            parse_claude_usage_text(BackendProvider::Claude, text, now, -3 * 3600).unwrap();
+        let secondary = snapshot.buckets[0].secondary.as_ref().unwrap();
+
+        assert_eq!(secondary.used_percent, 1.0);
+        assert_eq!(
+            secondary.resets_at,
+            parse_iso8601_utc("2027-01-05T06:00:00Z").unwrap()
         );
     }
 
